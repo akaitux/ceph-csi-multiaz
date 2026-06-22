@@ -22,6 +22,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -29,25 +30,34 @@ import (
 
 var kubeclient *kubernetes.Clientset
 
+func getK8sConfig() (*rest.Config, error) {
+	cPath := os.Getenv("KUBERNETES_CONFIG_PATH")
+	if cPath != "" {
+		cfg, err := clientcmd.BuildConfigFromFlags("", cPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get cluster config from %q: %w", cPath, err)
+		}
+
+		return cfg, nil
+	}
+
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get cluster config: %w", err)
+	}
+
+	return cfg, nil
+}
+
 // NewK8sClient create kubernetes client.
 func NewK8sClient() (*kubernetes.Clientset, error) {
 	if kubeclient != nil {
 		return kubeclient, nil
 	}
 
-	var cfg *rest.Config
-	var err error
-	cPath := os.Getenv("KUBERNETES_CONFIG_PATH")
-	if cPath != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", cPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get cluster config from %q: %w", cPath, err)
-		}
-	} else {
-		cfg, err = rest.InClusterConfig()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get cluster config: %w", err)
-		}
+	cfg, err := getK8sConfig()
+	if err != nil {
+		return nil, err
 	}
 	cfg.ContentType = runtime.ContentTypeProtobuf
 	client, err := kubernetes.NewForConfig(cfg)
@@ -56,6 +66,21 @@ func NewK8sClient() (*kubernetes.Clientset, error) {
 	}
 
 	kubeclient = client
+
+	return client, nil
+}
+
+// NewDynamicK8sClient creates a Kubernetes dynamic client for custom resources.
+func NewDynamicK8sClient() (dynamic.Interface, error) {
+	cfg, err := getK8sConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create dynamic client: %w", err)
+	}
 
 	return client, nil
 }

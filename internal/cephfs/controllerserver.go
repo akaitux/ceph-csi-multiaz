@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"syscall"
 
 	osdAdmin "github.com/ceph/go-ceph/common/admin/osd"
@@ -44,6 +45,15 @@ import (
 
 // ControllerServer struct of CEPH CSI driver with supported methods of CSI
 // controller server spec.
+var (
+	resolveControllerCredentialsForSnapshot = util.GetControllerServiceCredentialsForSnapshot
+	resolveControllerCredentialsForGroup    = util.GetControllerServiceCredentialsForGroupSnapshot
+	resolveSnapshotCredentialsViaTopology   = util.GetControllerServiceCredentialsForSnapshotViaTopology
+	resolveControllerCredentialsForVolume   = func(volumeID string) (map[string]string, error) {
+		return util.GetControllerServiceCredentials(volumeID, false)
+	}
+)
+
 type ControllerServer struct {
 	*csicommon.DefaultControllerServer
 	// A map storing all volumes with ongoing operations so that additional operations
@@ -228,6 +238,32 @@ func (cs *ControllerServer) checkContentSource(
 	return nil, nil, nil, status.Errorf(codes.InvalidArgument, "not a proper volume source %v", volumeSource)
 }
 
+func resolveCreateVolumeSourceSecrets(req *csi.CreateVolumeRequest) (map[string]string, error) {
+	secrets := req.GetSecrets()
+	if req.GetVolumeContentSource() == nil {
+		return secrets, nil
+	}
+
+	switch req.GetVolumeContentSource().GetType().(type) {
+	case *csi.VolumeContentSource_Snapshot:
+		snapshotID := req.GetVolumeContentSource().GetSnapshot().GetSnapshotId()
+		if snapshotID == "" {
+			return secrets, nil
+		}
+
+		return resolveControllerCredentialsForSnapshot(snapshotID)
+	case *csi.VolumeContentSource_Volume:
+		volumeID := req.GetVolumeContentSource().GetVolume().GetVolumeId()
+		if volumeID == "" {
+			return secrets, nil
+		}
+
+		return resolveControllerCredentialsForVolume(volumeID)
+	default:
+		return secrets, nil
+	}
+}
+
 // checkValidCreateVolumeRequest checks if the request is valid
 // CreateVolumeRequest by inspecting the request parameters.
 func checkValidCreateVolumeRequest(
@@ -284,6 +320,15 @@ func buildCreateVolumeResponse(
 				Segments: volOptions.Topology,
 			},
 		}
+		for k, v := range volOptions.Topology {
+			if strings.HasSuffix(k, "/zone") {
+				volumeContext["ceph.csi/zone"] = v
+				break
+			}
+		}
+	}
+	if volOptions.ClusterID != "" {
+		volumeContext["ceph.csi/clusterID"] = volOptions.ClusterID
 	}
 
 	return &csi.CreateVolumeResponse{Volume: volume}
@@ -304,6 +349,17 @@ func (cs *ControllerServer) CreateVolume(
 
 	// Configuration
 	secret := req.GetSecrets()
+	resolvedSecrets, resolveErr := resolveCreateVolumeSourceSecrets(req)
+	if resolveErr != nil {
+		_, hasClusterTopology := req.GetParameters()["clusterTopologyConfigMap"]
+		if len(secret) == 0 && !hasClusterTopology {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get create volume source credentials: %v", resolveErr)
+		}
+		log.WarningLog(ctx, "failed to resolve create volume source credentials, will use cluster topology credentials: %v", resolveErr)
+	} else {
+		secret = resolvedSecrets
+		req.Secrets = secret
+	}
 	requestName := req.GetName()
 
 	cr, err := util.NewAdminCredentials(secret)
@@ -354,7 +410,7 @@ func (cs *ControllerServer) CreateVolume(
 		// unset pvID as we dont have real subvolume for the parent volumeID as its a backing snapshot
 		pvID = nil
 		parentVol, _, sID, err = store.NewSnapshotOptionsFromID(ctx, parentVol.BackingSnapshotID, cr,
-			req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+			secret, cs.ClusterName, cs.SetMetadata)
 		if err != nil {
 			if errors.Is(err, cerrors.ErrSnapNotFound) {
 				return nil, status.Error(codes.NotFound, err.Error())
@@ -431,7 +487,7 @@ func (cs *ControllerServer) CreateVolume(
 	}()
 
 	// Create a volume
-	err = cs.createBackingVolume(ctx, volOptions, parentVol, vID, pvID, sID, req.GetSecrets())
+	err = cs.createBackingVolume(ctx, volOptions, parentVol, vID, pvID, sID, secret)
 	if err != nil {
 		if cerrors.IsCloneRetryError(err) {
 			return nil, status.Error(codes.Aborted, err.Error())
@@ -499,6 +555,13 @@ func (cs *ControllerServer) DeleteVolume(
 
 	volID := fsutil.VolumeID(req.GetVolumeId())
 	secrets := req.GetSecrets()
+	if len(secrets) == 0 {
+		var secretsErr error
+		secrets, secretsErr = util.GetControllerServiceCredentials(string(volID), false)
+		if secretsErr != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get controller delete credentials: %v", secretsErr)
+		}
+	}
 
 	// lock out parallel delete operations
 	if acquired := cs.VolumeLocks.TryAcquire(string(volID)); !acquired {
@@ -708,6 +771,13 @@ func (cs *ControllerServer) ControllerExpandVolume(
 
 	volID := req.GetVolumeId()
 	secret := req.GetSecrets()
+	if len(secret) == 0 {
+		var secretsErr error
+		secret, secretsErr = util.GetControllerServiceCredentials(volID, true)
+		if secretsErr != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get controller expand credentials: %v", secretsErr)
+		}
+	}
 
 	// lock out parallel delete operations
 	if acquired := cs.VolumeLocks.TryAcquire(volID); !acquired {
@@ -765,19 +835,26 @@ func (cs *ControllerServer) CreateSnapshot(
 	if err := cs.validateSnapshotReq(ctx, req); err != nil {
 		return nil, err
 	}
-	cr, err := util.NewAdminCredentials(req.GetSecrets())
+	sourceVolID := req.GetSourceVolumeId()
+	secrets := req.GetSecrets()
+	resolvedSecrets, err := resolveControllerCredentialsForVolume(sourceVolID)
+	if err != nil {
+		if len(secrets) == 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get snapshot source credentials: %v", err)
+		}
+		log.WarningLog(ctx, "failed to resolve snapshot source credentials for %s, falling back to request secrets: %v",
+			sourceVolID, err)
+	} else {
+		secrets = resolvedSecrets
+	}
+
+	cr, err := util.NewAdminCredentials(secrets)
 	if err != nil {
 		return nil, err
 	}
 	defer cr.DeleteCredentials()
 
-	clusterData, err := store.GetClusterInformation(req.GetParameters())
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
 	requestName := req.GetName()
-	sourceVolID := req.GetSourceVolumeId()
 	// Existence and conflict checks
 	if acquired := cs.SnapshotLocks.TryAcquire(requestName); !acquired {
 		log.ErrorLog(ctx, util.SnapshotOperationAlreadyExistsFmt, requestName)
@@ -796,7 +873,7 @@ func (cs *ControllerServer) CreateSnapshot(
 
 	// Find the volume using the provided VolumeID
 	parentVolOptions, vid, err := store.NewVolumeOptionsFromVolID(ctx,
-		sourceVolID, nil, req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+		sourceVolID, nil, secrets, cs.ClusterName, cs.SetMetadata)
 	if err != nil {
 		if errors.Is(err, util.ErrPoolNotFound) {
 			log.WarningLog(ctx, "failed to get backend volume for %s: %v", sourceVolID, err)
@@ -812,19 +889,11 @@ func (cs *ControllerServer) CreateSnapshot(
 	}
 	defer parentVolOptions.Destroy()
 
-	if clusterData.ClusterID != parentVolOptions.ClusterID {
-		return nil, status.Errorf(
-			codes.InvalidArgument,
-			"requested cluster id %s not matching subvolume cluster id %s",
-			clusterData.ClusterID,
-			parentVolOptions.ClusterID)
-	}
-
 	if parentVolOptions.BackingSnapshot {
 		return nil, status.Error(codes.InvalidArgument, "cannot snapshot a snapshot-backed volume")
 	}
 
-	cephfsSnap, genSnapErr := store.GenSnapFromOptions(ctx, req)
+	cephfsSnap, genSnapErr := store.GenSnapFromOptions(ctx, req, parentVolOptions.ClusterID, parentVolOptions.Monitors)
 	if genSnapErr != nil {
 		return nil, status.Error(codes.Internal, genSnapErr.Error())
 	}
@@ -995,15 +1064,34 @@ func (cs *ControllerServer) DeleteSnapshot(
 		return nil, err
 	}
 
-	cr, err := util.NewAdminCredentials(req.GetSecrets())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	defer cr.DeleteCredentials()
 	snapshotID := req.GetSnapshotId()
 	if snapshotID == "" {
 		return nil, status.Error(codes.InvalidArgument, "snapshot ID cannot be empty")
 	}
+
+	secrets := req.GetSecrets()
+	resolvedSecrets, err := resolveControllerCredentialsForSnapshot(snapshotID)
+	if err != nil {
+		if len(secrets) > 0 {
+			log.WarningLog(ctx, "failed to resolve snapshot delete credentials for %s, falling back to request secrets: %v",
+				snapshotID, err)
+		} else {
+			// Source PV may be gone; try cluster topology credentials from VolumeSnapshotClass.
+			resolvedSecrets, err = resolveSnapshotCredentialsViaTopology(snapshotID)
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "failed to get snapshot delete credentials: %v", err)
+			}
+			secrets = resolvedSecrets
+		}
+	} else {
+		secrets = resolvedSecrets
+	}
+
+	cr, err := util.NewAdminCredentials(secrets)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	defer cr.DeleteCredentials()
 
 	if acquired := cs.SnapshotLocks.TryAcquire(snapshotID); !acquired {
 		log.ErrorLog(ctx, util.SnapshotOperationAlreadyExistsFmt, snapshotID)
@@ -1021,7 +1109,7 @@ func (cs *ControllerServer) DeleteSnapshot(
 	defer cs.OperationLocks.ReleaseDeleteLock(snapshotID)
 
 	volOpt, snapInfo, sid, err := store.NewSnapshotOptionsFromID(ctx, snapshotID, cr,
-		req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+		secrets, cs.ClusterName, cs.SetMetadata)
 	if err != nil {
 		switch {
 		case errors.Is(err, util.ErrPoolNotFound):
@@ -1164,18 +1252,14 @@ func (cs *ControllerServer) ControllerUnpublishVolume(
 
 	secrets := req.GetSecrets()
 	if secrets == nil {
-		secretName, secretNamespace, err := util.GetControllerPublishSecretRef(volumeId, util.CephFsType)
-		if err != nil {
-			log.WarningLog(ctx, "controller publish secret not found: %v", err)
+		var secretsErr error
+		secrets, secretsErr = util.GetControllerServiceCredentials(volumeId, false)
+		if secretsErr != nil {
+			log.WarningLog(ctx, "controller publish secret not found: %v", secretsErr)
 
 			// If the secret is not found, return success to not break for older PVs
 			// without controller-publish secrets.
 			return &csi.ControllerUnpublishVolumeResponse{}, nil
-		}
-
-		secrets, err = k8s.GetSecret(secretName, secretNamespace)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get controller publish secret from k8s: %w", err)
 		}
 	}
 

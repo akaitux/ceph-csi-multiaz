@@ -118,3 +118,14 @@ func GetSnapshotMetadataKeys() []string {
 		volSnapContentNameKey,
 	}
 }
+
+// GetVolumeSnapshotName returns the VolumeSnapshot name from CSI parameters.
+func GetVolumeSnapshotName(params map[string]string) string { return params[volSnapNameKey] }
+
+// GetVolumeSnapshotNamespace returns the VolumeSnapshot namespace from CSI parameters.
+func GetVolumeSnapshotNamespace(params map[string]string) string { return params[volSnapNamespaceKey] }
+
+// GetVolumeSnapshotContentName returns the VolumeSnapshotContent name from CSI parameters.
+func GetVolumeSnapshotContentName(params map[string]string) string {
+	return params[volSnapContentNameKey]
+}

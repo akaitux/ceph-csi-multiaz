@@ -64,10 +64,6 @@ func validateMetadataAllocatedReq(req *csi.GetMetadataAllocatedRequest) error {
 		return status.Error(codes.InvalidArgument, "snapshot ID cannot be empty")
 	}
 
-	if req.GetSecrets() == nil || len(req.GetSecrets()) == 0 {
-		return status.Error(codes.InvalidArgument, "secrets cannot be nil or empty")
-	}
-
 	if req.GetMaxResults() < 0 {
 		return status.Error(codes.InvalidArgument, "max results cannot be negative")
 	}
@@ -102,8 +98,15 @@ func (cs *ControllerServer) GetMetadataAllocated(
 	}
 
 	snapshotID := req.GetSnapshotId()
+	secrets := req.GetSecrets()
+	if len(secrets) == 0 {
+		secrets, err = resolveControllerCredentialsForSnapshot(snapshotID)
+		if err != nil {
+			return status.Errorf(codes.InvalidArgument, "failed to get snapshot metadata credentials: %v", err)
+		}
+	}
 
-	mgr := NewManager(cs.Driver.GetInstanceID(), nil, req.GetSecrets())
+	mgr := NewManager(cs.Driver.GetInstanceID(), nil, secrets)
 	defer mgr.Destroy(ctx)
 
 	rbdSnap, err := mgr.GetSnapshotByID(ctx, snapshotID)
@@ -156,10 +159,6 @@ func validateMetadataDeltaReq(req *csi.GetMetadataDeltaRequest) error {
 		return status.Error(codes.InvalidArgument, "target snapshot ID cannot be empty")
 	}
 
-	if req.GetSecrets() == nil || len(req.GetSecrets()) == 0 {
-		return status.Error(codes.InvalidArgument, "secrets cannot be nil or empty")
-	}
-
 	if req.GetMaxResults() < 0 {
 		return status.Error(codes.InvalidArgument, "max results cannot be negative")
 	}
@@ -196,10 +195,26 @@ func (cs *ControllerServer) GetMetadataDelta(
 	baseSnapshotID := req.GetBaseSnapshotId()
 	targetSnapshotID := req.GetTargetSnapshotId()
 
-	mgr := NewManager(cs.Driver.GetInstanceID(), nil, req.GetSecrets())
-	defer mgr.Destroy(ctx)
+	requestSecrets := req.GetSecrets()
+	targetSecrets, baseSecrets := requestSecrets, requestSecrets
+	if len(requestSecrets) == 0 {
+		targetSecrets, err = resolveControllerCredentialsForSnapshot(targetSnapshotID)
+		if err != nil {
+			return status.Errorf(codes.InvalidArgument, "failed to get target snapshot metadata credentials: %v", err)
+		}
+		baseSecrets, err = resolveControllerCredentialsForSnapshot(baseSnapshotID)
+		if err != nil {
+			return status.Errorf(codes.InvalidArgument, "failed to get base snapshot metadata credentials: %v", err)
+		}
+	}
 
-	baseRBDSnap, err := mgr.GetSnapshotByID(ctx, baseSnapshotID)
+	baseMgr := NewManager(cs.Driver.GetInstanceID(), nil, baseSecrets)
+	defer baseMgr.Destroy(ctx)
+
+	targetMgr := NewManager(cs.Driver.GetInstanceID(), nil, targetSecrets)
+	defer targetMgr.Destroy(ctx)
+
+	baseRBDSnap, err := baseMgr.GetSnapshotByID(ctx, baseSnapshotID)
 	if err != nil {
 		if errors.Is(err, rbderrors.ErrImageNotFound) {
 			log.ErrorLog(ctx, "snapshot %q not found: %v", baseSnapshotID, err)
@@ -211,7 +226,7 @@ func (cs *ControllerServer) GetMetadataDelta(
 	}
 	defer baseRBDSnap.Destroy(ctx)
 
-	targetRBDSnap, err := mgr.GetSnapshotByID(ctx, targetSnapshotID)
+	targetRBDSnap, err := targetMgr.GetSnapshotByID(ctx, targetSnapshotID)
 	if err != nil {
 		if errors.Is(err, rbderrors.ErrImageNotFound) {
 			log.ErrorLog(ctx, "snapshot %q not found: %v", targetSnapshotID, err)

@@ -18,6 +18,7 @@ package util
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -330,6 +331,222 @@ func TestFindPoolAndTopology(t *testing.T) {
 	_, _, topoSegment, err = MatchPoolAndTopology(&validMultipleTopoPools, &validAccReq, pool1)
 	err = checkOutput(err, pool1, topoSegment)
 	checkAndReportError(t, "expected success got:", err)
+}
+
+func TestFindClusterAndTopology(t *testing.T) {
+	t.Parallel()
+
+	clusterTopologies := []ClusterTopology{
+		{
+			ClusterID: "cluster-a",
+			Zones:     []string{"az01"},
+			Pool:      "pool-a",
+		},
+		{
+			ClusterID: "cluster-b",
+			Zones:     []string{"az02"},
+			Pool:      "pool-b",
+		},
+	}
+
+	req := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"topology.rbd.csi.ceph.com/zone": "az02",
+				},
+			},
+		},
+		Requisite: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"topology.rbd.csi.ceph.com/zone": "az01",
+				},
+			},
+		},
+	}
+
+	cluster, segments, err := FindClusterAndTopology(&clusterTopologies, req)
+	if err != nil {
+		t.Fatalf("expected success, got error: %v", err)
+	}
+	if cluster.ClusterID != "cluster-b" {
+		t.Fatalf("expected cluster-b, got %q", cluster.ClusterID)
+	}
+	if segments["topology.rbd.csi.ceph.com/zone"] != "az02" {
+		t.Fatalf("expected matched topology zone az02, got %+v", segments)
+	}
+}
+
+func TestFindClusterAndTopologyRequiresZoneSegment(t *testing.T) {
+	t.Parallel()
+
+	clusterTopologies := []ClusterTopology{
+		{
+			ClusterID: "cluster-a",
+			Zones:     []string{"az01"},
+			Pool:      "pool-a",
+		},
+	}
+
+	req := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"topology.rbd.csi.ceph.com/region": "region-1",
+				},
+			},
+		},
+	}
+
+	_, _, err := FindClusterAndTopology(&clusterTopologies, req)
+	if err == nil {
+		t.Fatal("expected error when zone segment is missing")
+	}
+	if !strings.Contains(err.Error(), "requested topology") {
+		t.Fatalf("expected detailed error, got %v", err)
+	}
+}
+
+func TestFindClusterAndTopologyWithRequisiteOnly(t *testing.T) {
+	t.Parallel()
+
+	clusterTopologies := []ClusterTopology{
+		{
+			ClusterID: "cluster-a",
+			Zones:     []string{"az01"},
+			Pool:      "pool-a",
+		},
+		{
+			ClusterID: "cluster-b",
+			Zones:     []string{"az02"},
+			Pool:      "pool-b",
+		},
+	}
+
+	req := &csi.TopologyRequirement{
+		Requisite: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"topology.rbd.csi.ceph.com/zone": "az01",
+				},
+			},
+			{
+				Segments: map[string]string{
+					"topology.rbd.csi.ceph.com/zone": "az02",
+				},
+			},
+		},
+	}
+
+	cluster, segments, err := FindClusterAndTopology(&clusterTopologies, req)
+	if err != nil {
+		t.Fatalf("expected success, got error: %v", err)
+	}
+	if cluster.ClusterID != "cluster-a" {
+		t.Fatalf("expected cluster-a, got %q", cluster.ClusterID)
+	}
+	if segments["topology.rbd.csi.ceph.com/zone"] != "az01" {
+		t.Fatalf("expected matched topology zone az01, got %+v", segments)
+	}
+}
+
+func TestFindClusterByID(t *testing.T) {
+	t.Parallel()
+
+	topologies := []ClusterTopology{
+		{ClusterID: "alpha", Zones: []string{"az1"}, Pool: "pool-a", SecretName: "secret-a"},
+		{ClusterID: "beta", Zones: []string{"az2", "az3"}, Pool: "pool-b"},
+	}
+
+	tests := []struct {
+		name      string
+		clusterID string
+		wantFound bool
+		wantID    string
+	}{
+		{"found first", "alpha", true, "alpha"},
+		{"found second", "beta", true, "beta"},
+		{"not found", "gamma", false, ""},
+		{"empty id", "", false, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ct, found := FindClusterByID(&topologies, tt.clusterID)
+			if found != tt.wantFound {
+				t.Fatalf("FindClusterByID() found = %v, want %v", found, tt.wantFound)
+			}
+			if found && ct.ClusterID != tt.wantID {
+				t.Fatalf("FindClusterByID() ClusterID = %q, want %q", ct.ClusterID, tt.wantID)
+			}
+		})
+	}
+
+	// nil slice returns not-found
+	_, found := FindClusterByID(nil, "alpha")
+	if found {
+		t.Error("FindClusterByID(nil, ...) should return false")
+	}
+}
+
+func TestBuildTopologyRequirementForCluster(t *testing.T) {
+	t.Parallel()
+
+	const zoneKey = "topology.rbd.csi.ceph.com/zone"
+
+	cluster := ClusterTopology{
+		ClusterID: "snap-cluster",
+		Zones:     []string{"az-snap"},
+	}
+
+	existingReq := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{Segments: map[string]string{zoneKey: "az-node"}},
+		},
+		Requisite: []*csi.Topology{
+			{Segments: map[string]string{zoneKey: "az-node"}},
+		},
+	}
+
+	got := BuildTopologyRequirementForCluster(cluster, existingReq)
+	if got == existingReq {
+		t.Fatal("expected a new TopologyRequirement, got the original")
+	}
+	if len(got.GetPreferred()) != 1 {
+		t.Fatalf("expected 1 preferred topology, got %d", len(got.GetPreferred()))
+	}
+	if got.GetPreferred()[0].GetSegments()[zoneKey] != "az-snap" {
+		t.Fatalf("expected zone az-snap, got %v", got.GetPreferred()[0].GetSegments())
+	}
+
+	// no zone key in existing req → unchanged
+	noZoneReq := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{Segments: map[string]string{"topology.rbd.csi.ceph.com/region": "r1"}},
+		},
+	}
+	unchanged := BuildTopologyRequirementForCluster(cluster, noZoneReq)
+	if unchanged != noZoneReq {
+		t.Error("expected original req when no zone key found")
+	}
+
+	// nil existingReq → nil returned
+	nilResult := BuildTopologyRequirementForCluster(cluster, nil)
+	if nilResult != nil {
+		t.Error("expected nil when existingReq is nil")
+	}
+
+	// multi-zone cluster builds multiple preferred entries
+	multiZone := ClusterTopology{
+		ClusterID: "multi",
+		Zones:     []string{"az1", "az2"},
+	}
+	multi := BuildTopologyRequirementForCluster(multiZone, existingReq)
+	if len(multi.GetPreferred()) != 2 {
+		t.Fatalf("expected 2 preferred topologies for 2 zones, got %d", len(multi.GetPreferred()))
+	}
 }
 
 /*

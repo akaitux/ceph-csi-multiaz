@@ -124,6 +124,17 @@ type TopologyConstrainedPool struct {
 	DomainSegments []topologySegment `json:"domainSegments"`
 }
 
+// ClusterTopology stores the cluster configuration for multi-cluster topology-aware provisioning.
+type ClusterTopology struct {
+	ClusterID string   `json:"clusterID"`
+	Monitors  string   `json:"monitors"`
+	Zones     []string `json:"zones"`
+	Pool      string   `json:"pool"`
+	DataPool  string   `json:"dataPool,omitempty"`
+	// SecretName is the name of the secret containing credentials for this cluster.
+	SecretName string `json:"secretName,omitempty"`
+}
+
 // GetTopologyFromRequest extracts TopologyConstrainedPools and passed in accessibility constraints
 // from a CSI CreateVolume request.
 func GetTopologyFromRequest(
@@ -153,6 +164,50 @@ func GetTopologyFromRequest(
 	}
 
 	return &topologyPools, accessibilityRequirements, nil
+}
+
+// GetClusterTopologiesFromRequest extracts ClusterTopologies from a ConfigMap specified in the request parameters.
+func GetClusterTopologiesFromRequest(
+	req *csi.CreateVolumeRequest,
+) (*[]ClusterTopology, *csi.TopologyRequirement, error) {
+	var clusterTopologies []ClusterTopology
+
+	clusterTopologyConfigMap := req.GetParameters()["clusterTopologyConfigMap"]
+	if clusterTopologyConfigMap == "" {
+		return nil, nil, nil
+	}
+
+	accessibilityRequirements := req.GetAccessibilityRequirements()
+	if accessibilityRequirements == nil {
+		return nil, nil, nil
+	}
+
+	namespace, err := GetPodNamespace()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get pod namespace: %w", err)
+	}
+	cm, err := k8s.GetConfigMap(namespace, clusterTopologyConfigMap)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get ConfigMap %s/%s: %w", namespace, clusterTopologyConfigMap, err)
+	}
+
+	configJSON, ok := cm.Data["config.json"]
+	if !ok {
+		return nil, nil, fmt.Errorf("config.json not found in ConfigMap %s/%s", namespace, clusterTopologyConfigMap)
+	}
+
+	var config struct {
+		ClusterTopology []ClusterTopology `json:"clusterTopology"`
+	}
+
+	err = json.Unmarshal([]byte(configJSON), &config)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse config.json: %w", err)
+	}
+
+	clusterTopologies = config.ClusterTopology
+
+	return &clusterTopologies, accessibilityRequirements, nil
 }
 
 // MatchPoolAndTopology returns the topology map, if the passed in pool matches any
@@ -253,4 +308,108 @@ func extractDomainsFromlabels(topology *csi.Topology) map[string]string {
 	}
 
 	return domainMap
+}
+
+// FindClusterByID returns the ClusterTopology whose ClusterID equals id.
+func FindClusterByID(clusterTopologies *[]ClusterTopology, clusterID string) (ClusterTopology, bool) {
+	if clusterTopologies == nil || clusterID == "" {
+		return ClusterTopology{}, false
+	}
+	for _, ct := range *clusterTopologies {
+		if ct.ClusterID == clusterID {
+			return ct, true
+		}
+	}
+	return ClusterTopology{}, false
+}
+
+// BuildTopologyRequirementForCluster synthesises a TopologyRequirement whose
+// preferred/requisite entries cover every zone in cluster. The zone key is
+// inferred from existingReq (the first segment key ending in "/zone"). If no
+// such key is found, existingReq is returned unchanged.
+func BuildTopologyRequirementForCluster(
+	cluster ClusterTopology,
+	existingReq *csi.TopologyRequirement,
+) *csi.TopologyRequirement {
+	if existingReq == nil || len(cluster.Zones) == 0 {
+		return existingReq
+	}
+
+	zoneKey := ""
+	for _, topo := range append(existingReq.GetPreferred(), existingReq.GetRequisite()...) {
+		for k := range topo.GetSegments() {
+			if strings.HasSuffix(k, "/zone") {
+				zoneKey = k
+				break
+			}
+		}
+		if zoneKey != "" {
+			break
+		}
+	}
+	if zoneKey == "" {
+		return existingReq
+	}
+
+	topologies := make([]*csi.Topology, 0, len(cluster.Zones))
+	for _, zone := range cluster.Zones {
+		topologies = append(topologies, &csi.Topology{
+			Segments: map[string]string{zoneKey: zone},
+		})
+	}
+	return &csi.TopologyRequirement{
+		Preferred: topologies,
+		Requisite: topologies,
+	}
+}
+
+// FindClusterAndTopology finds the cluster that matches the topology requirements based on zones.
+func FindClusterAndTopology(clusterTopologies *[]ClusterTopology,
+	accessibilityRequirements *csi.TopologyRequirement,
+) (ClusterTopology, map[string]string, error) {
+	if clusterTopologies == nil || accessibilityRequirements == nil {
+		return ClusterTopology{}, nil, nil
+	}
+
+	preferred := accessibilityRequirements.GetPreferred()
+	if len(preferred) == 0 {
+		preferred = accessibilityRequirements.GetRequisite()
+	}
+
+	for _, topology := range preferred {
+		cluster := matchClusterToTopology(clusterTopologies, topology)
+		if cluster.ClusterID != "" {
+			return cluster, topology.GetSegments(), nil
+		}
+	}
+
+	requisite := accessibilityRequirements.GetRequisite()
+	for _, topology := range requisite {
+		cluster := matchClusterToTopology(clusterTopologies, topology)
+		if cluster.ClusterID != "" {
+			return cluster, topology.GetSegments(), nil
+		}
+	}
+
+	return ClusterTopology{}, nil, fmt.Errorf("none of the configured cluster topologies matched requested topology constraints: clusters (%+v) requested topology (%+v)",
+		*clusterTopologies, accessibilityRequirements)
+}
+
+// matchClusterToTopology finds the cluster that has the zone in its zones list.
+func matchClusterToTopology(clusterTopologies *[]ClusterTopology, topology *csi.Topology) ClusterTopology {
+	domainMap := extractDomainsFromlabels(topology)
+	zone, ok := domainMap["zone"]
+	if !ok {
+		return ClusterTopology{}
+	}
+
+	for _, cluster := range *clusterTopologies {
+		for _, z := range cluster.Zones {
+			if z == zone {
+				return cluster
+			}
+		}
+	}
+
+	return ClusterTopology{}
 }

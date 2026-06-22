@@ -61,13 +61,24 @@ func (cs *ControllerServer) validateCreateVolumeGroupSnapshotRequest(
 	}
 
 	param := req.GetParameters()
-	// check for ClusterID and fsName
-	if value, ok := param["clusterID"]; !ok || value == "" {
-		return status.Error(codes.InvalidArgument, "missing or empty clusterID")
+	if err := validateGroupSnapshotClusterParams(param); err != nil {
+		return err
 	}
 
 	if value, ok := param["fsName"]; !ok || value == "" {
 		return status.Error(codes.InvalidArgument, "missing or empty fsName")
+	}
+
+	return nil
+}
+
+// validateGroupSnapshotClusterParams checks that either clusterID or
+// clusterTopologyConfigMap is present in the group snapshot parameters.
+func validateGroupSnapshotClusterParams(param map[string]string) error {
+	if value, ok := param["clusterID"]; !ok || value == "" {
+		if _, ok := param["clusterTopologyConfigMap"]; !ok {
+			return status.Error(codes.InvalidArgument, "missing or empty clusterID")
+		}
 	}
 
 	return nil
@@ -93,7 +104,21 @@ func (cs *ControllerServer) CreateVolumeGroupSnapshot(
 	}
 	defer cs.VolumeGroupLocks.Release(requestName)
 
-	cr, err := util.NewAdminCredentials(req.GetSecrets())
+	secrets := req.GetSecrets()
+	if len(req.GetSourceVolumeIds()) > 0 {
+		resolvedSecrets, resolveErr := resolveControllerCredentialsForVolume(req.GetSourceVolumeIds()[0])
+		if resolveErr != nil {
+			if len(secrets) == 0 {
+				return nil, status.Errorf(codes.InvalidArgument, "failed to get volume group snapshot credentials: %v", resolveErr)
+			}
+			log.WarningLog(ctx, "failed to resolve volume group snapshot credentials, falling back to request secrets: %v", resolveErr)
+		} else {
+			secrets = resolvedSecrets
+			req.Secrets = secrets
+		}
+	}
+
+	cr, err := util.NewAdminCredentials(secrets)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -115,7 +140,7 @@ func (cs *ControllerServer) CreateVolumeGroupSnapshot(
 	}
 
 	// Get the fs names and subvolume from the volume ids to execute quiesce commands.
-	fsMap, err := getFsNamesAndSubVolumeFromVolumeIDs(ctx, req.GetSecrets(), req.GetSourceVolumeIds(), cr)
+	fsMap, err := getFsNamesAndSubVolumeFromVolumeIDs(ctx, secrets, req.GetSourceVolumeIds(), cr)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to get fs names and subvolume from volume ids: %v", err)
 
@@ -142,7 +167,7 @@ func (cs *ControllerServer) CreateVolumeGroupSnapshot(
 	if err != nil {
 		log.ErrorLog(ctx, "failed to quiesce filesystems: %v", err)
 		if !errors.Is(err, cerrors.ErrQuiesceInProgress) {
-			uErr := cs.deleteSnapshotsAndUndoReservation(ctx, vgs, cr, fsMap, req.GetSecrets())
+			uErr := cs.deleteSnapshotsAndUndoReservation(ctx, vgs, cr, fsMap, secrets)
 			if uErr != nil {
 				log.ErrorLog(ctx, "failed to delete snapshot and undo reservation: %v", uErr)
 			}
@@ -161,7 +186,7 @@ func (cs *ControllerServer) CreateVolumeGroupSnapshot(
 
 		if !errors.Is(err, cerrors.ErrQuiesceInProgress) {
 			// Handle Undo reservation and timeout as well
-			uErr := cs.deleteSnapshotsAndUndoReservation(ctx, vgs, cr, fsMap, req.GetSecrets())
+			uErr := cs.deleteSnapshotsAndUndoReservation(ctx, vgs, cr, fsMap, secrets)
 			if uErr != nil {
 				log.ErrorLog(ctx, "failed to delete snapshot and undo reservation: %v", uErr)
 			}
@@ -717,7 +742,18 @@ func (cs *ControllerServer) DeleteVolumeGroupSnapshot(ctx context.Context,
 	}
 	defer cs.VolumeGroupLocks.Release(groupSnapshotID)
 
-	cr, err := util.NewAdminCredentials(req.GetSecrets())
+	secrets := req.GetSecrets()
+	resolvedSecrets, resolveErr := resolveControllerCredentialsForGroup(groupSnapshotID)
+	if resolveErr != nil {
+		if len(secrets) == 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get volume group snapshot delete credentials: %v", resolveErr)
+		}
+		log.WarningLog(ctx, "failed to resolve volume group snapshot delete credentials, falling back to request secrets: %v", resolveErr)
+	} else {
+		secrets = resolvedSecrets
+	}
+
+	cr, err := util.NewAdminCredentials(secrets)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -742,7 +778,7 @@ func (cs *ControllerServer) DeleteVolumeGroupSnapshot(ctx context.Context,
 	// deleteSnapshotsAndUndoReservation will reset quiesce of the subvolumes.
 	// In case of DeleteVolumeGoupSnapshot, there is no need for quiesce at all.
 	// Passing empty fsMap, deleteSnapshotsAndUndoReservation will reset quiesce operation.
-	err = cs.deleteSnapshotsAndUndoReservation(ctx, vgsi, cr, core.EmptyFSQuiesceClientMap, req.GetSecrets())
+	err = cs.deleteSnapshotsAndUndoReservation(ctx, vgsi, cr, core.EmptyFSQuiesceClientMap, secrets)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to delete snapshot and undo reservation: %v", err)
 		err = extractDeleteVolumeGroupError(err)

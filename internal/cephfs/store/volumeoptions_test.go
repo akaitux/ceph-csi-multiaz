@@ -218,3 +218,30 @@ func TestIsShallowVolumeSupported(t *testing.T) {
 		})
 	}
 }
+
+func TestGenSnapFromOptionsUsesSourceVolumeCluster(t *testing.T) {
+	t.Parallel()
+
+	req := &csi.CreateSnapshotRequest{
+		Name:       "snap-1",
+		Parameters: map[string]string{"snapshotNamePrefix": "snap-prefix"},
+	}
+
+	snap, err := GenSnapFromOptions(t.Context(), req, "cluster-a", "mon-a")
+	if err != nil {
+		t.Fatalf("GenSnapFromOptions() error = %v", err)
+	}
+
+	if snap.RequestName != req.GetName() {
+		t.Fatalf("RequestName = %q, want %q", snap.RequestName, req.GetName())
+	}
+	if snap.ClusterID != "cluster-a" {
+		t.Fatalf("ClusterID = %q, want %q", snap.ClusterID, "cluster-a")
+	}
+	if snap.Monitors != "mon-a" {
+		t.Fatalf("Monitors = %q, want %q", snap.Monitors, "mon-a")
+	}
+	if snap.NamePrefix != "snap-prefix" {
+		t.Fatalf("NamePrefix = %q, want %q", snap.NamePrefix, "snap-prefix")
+	}
+}

@@ -24,6 +24,7 @@ import (
 
 	"github.com/ceph/go-ceph/rados"
 	librbd "github.com/ceph/go-ceph/rbd"
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
 
 	rbderrors "github.com/ceph/ceph-csi/internal/rbd/errors"
@@ -246,6 +247,46 @@ func TestGetCephClientLogFileName(t *testing.T) {
 	}
 }
 
+func TestGenSnapFromOptionsUsesSourceVolumeCluster(t *testing.T) {
+	t.Parallel()
+
+	rbdVol := &rbdVolume{
+		rbdImage: rbdImage{
+			Pool:           "pool-a",
+			JournalPool:    "journal-a",
+			RadosNamespace: "ns-a",
+			ClusterID:      "cluster-a",
+			Monitors:       "mon-a",
+		},
+	}
+
+	rbdSnap, err := genSnapFromOptions(t.Context(), rbdVol, map[string]string{
+		"snapshotNamePrefix": "snap-prefix",
+	})
+	if err != nil {
+		t.Fatalf("genSnapFromOptions() error = %v", err)
+	}
+
+	if rbdSnap.ClusterID != rbdVol.ClusterID {
+		t.Fatalf("ClusterID = %q, want %q", rbdSnap.ClusterID, rbdVol.ClusterID)
+	}
+	if rbdSnap.Monitors != rbdVol.Monitors {
+		t.Fatalf("Monitors = %q, want %q", rbdSnap.Monitors, rbdVol.Monitors)
+	}
+	if rbdSnap.Pool != rbdVol.Pool {
+		t.Fatalf("Pool = %q, want %q", rbdSnap.Pool, rbdVol.Pool)
+	}
+	if rbdSnap.JournalPool != rbdVol.JournalPool {
+		t.Fatalf("JournalPool = %q, want %q", rbdSnap.JournalPool, rbdVol.JournalPool)
+	}
+	if rbdSnap.RadosNamespace != rbdVol.RadosNamespace {
+		t.Fatalf("RadosNamespace = %q, want %q", rbdSnap.RadosNamespace, rbdVol.RadosNamespace)
+	}
+	if rbdSnap.NamePrefix != "snap-prefix" {
+		t.Fatalf("NamePrefix = %q, want %q", rbdSnap.NamePrefix, "snap-prefix")
+	}
+}
+
 func TestStrategicActionOnLogFile(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -386,6 +427,94 @@ func Test_checkValidImageFeatures(t *testing.T) {
 				t.Errorf("checkValidImageFeatures() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestUpdateTopologyConstraintsSetsClusterSecretName verifies that
+// updateTopologyConstraints is the sole owner of rbdVol.ClusterSecretName in
+// the multi-AZ path — CreateVolume must not set it separately.
+func TestUpdateTopologyConstraintsSetsClusterSecretName(t *testing.T) {
+	t.Parallel()
+
+	clusterTopologies := []util.ClusterTopology{
+		{
+			ClusterID:  "cluster-az1",
+			Monitors:   "mon1:6789",
+			Pool:       "rbd-az1",
+			SecretName: "ceph-secret-az1",
+			Zones:      []string{"az1"},
+		},
+	}
+
+	rbdVol := &rbdVolume{
+		ClusterTopologies: &clusterTopologies,
+		TopologyRequirement: &csi.TopologyRequirement{
+			Preferred: []*csi.Topology{
+				{Segments: map[string]string{"zone": "az1"}},
+			},
+		},
+	}
+
+	if rbdVol.ClusterSecretName != "" {
+		t.Fatal("ClusterSecretName must be empty before updateTopologyConstraints")
+	}
+
+	// updateTopologyConstraints sets ClusterSecretName before calling
+	// GetRBDRadosNamespace, so we can ignore the config-file error here.
+	_ = updateTopologyConstraints(rbdVol, nil)
+
+	if rbdVol.ClusterSecretName != "ceph-secret-az1" {
+		t.Errorf("ClusterSecretName = %q, want %q", rbdVol.ClusterSecretName, "ceph-secret-az1")
+	}
+	if rbdVol.ClusterID != "cluster-az1" {
+		t.Errorf("ClusterID = %q, want %q", rbdVol.ClusterID, "cluster-az1")
+	}
+}
+
+// TestUpdateTopologyConstraintsSetsClusterFieldsForSnapshot verifies that
+// when restoring from a snapshot with cluster topology enabled,
+// updateTopologyConstraints sets ClusterID, Monitors, and ClusterSecretName on
+// rbdVol (so rbdVol.Connect can reach the correct cluster).
+func TestUpdateTopologyConstraintsSetsClusterFieldsForSnapshot(t *testing.T) {
+	t.Parallel()
+
+	clusterTopologies := []util.ClusterTopology{
+		{
+			ClusterID:  "cluster-az1",
+			Monitors:   "mon1:6789",
+			Pool:       "rbd-az1",
+			SecretName: "ceph-secret-az1",
+			Zones:      []string{"az1"},
+		},
+	}
+
+	rbdVol := &rbdVolume{
+		ClusterTopologies: &clusterTopologies,
+		TopologyRequirement: &csi.TopologyRequirement{
+			Preferred: []*csi.Topology{
+				{Segments: map[string]string{"zone": "az1"}},
+			},
+		},
+	}
+
+	rbdSnap := &rbdSnapshot{
+		rbdImage: rbdImage{
+			Pool: "rbd-az1",
+		},
+	}
+
+	// GetRBDRadosNamespace will fail without a real config file; that's acceptable
+	// since ClusterID and ClusterSecretName are set before that call.
+	_ = updateTopologyConstraints(rbdVol, rbdSnap)
+
+	if rbdVol.ClusterID != "cluster-az1" {
+		t.Errorf("ClusterID = %q, want %q", rbdVol.ClusterID, "cluster-az1")
+	}
+	if rbdVol.Monitors != "mon1:6789" {
+		t.Errorf("Monitors = %q, want %q", rbdVol.Monitors, "mon1:6789")
+	}
+	if rbdVol.ClusterSecretName != "ceph-secret-az1" {
+		t.Errorf("ClusterSecretName = %q, want %q", rbdVol.ClusterSecretName, "ceph-secret-az1")
 	}
 }
 

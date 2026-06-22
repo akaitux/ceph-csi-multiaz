@@ -118,3 +118,49 @@ func TestControllerServer_validateCreateVolumeGroupSnapshotRequest(t *testing.T)
 		})
 	}
 }
+
+// TestGroupSnapshotParamsAllowClusterTopologyConfigMap verifies that the
+// parameter validation logic accepts clusterTopologyConfigMap as a valid
+// alternative to clusterID.  We test the params directly because the outer
+// validateCreateVolumeGroupSnapshotRequest fails early on the capability
+// check when using a bare test driver.
+func TestGroupSnapshotParamsAllowClusterTopologyConfigMap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		params  map[string]string
+		wantErr bool
+	}{
+		{
+			name:    "clusterID present — accepted",
+			params:  map[string]string{"clusterID": "cluster-1", "fsName": "myfs"},
+			wantErr: false,
+		},
+		{
+			name:    "clusterTopologyConfigMap present — accepted",
+			params:  map[string]string{"clusterTopologyConfigMap": "my-cm", "fsName": "myfs"},
+			wantErr: false,
+		},
+		{
+			name:    "neither clusterID nor clusterTopologyConfigMap — rejected",
+			params:  map[string]string{"fsName": "myfs"},
+			wantErr: true,
+		},
+		{
+			name:    "empty clusterID without clusterTopologyConfigMap — rejected",
+			params:  map[string]string{"clusterID": "", "fsName": "myfs"},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateGroupSnapshotClusterParams(tt.params)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateGroupSnapshotClusterParams() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

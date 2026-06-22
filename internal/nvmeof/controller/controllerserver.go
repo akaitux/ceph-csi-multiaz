@@ -585,10 +585,9 @@ func (cs *Server) modifyNVMeoFQoS(
 
 	// Step 1: Get secrets
 
-	// Since ControllerModifyVolume doesn't receive volume context and dont have option to take secrets
-	// because there is no "csi.storage.k8s.io/controller-modify-secret-name" field in the SC !,
-	// the full solution for it is to use GetControllerExpandSecretRef but there is no such function yet.
-	// TODO: change the call to GetControllerExpandSecretRef once it is implemented.
+	// Since ControllerModifyVolume doesn't receive volume context and there is no
+	// "csi.storage.k8s.io/controller-modify-secret-name" field in the StorageClass,
+	// this path still falls back to the controller publish secret.
 	secrets := req.GetSecrets()
 	if secrets == nil {
 		secretName, secretNamespace, err := util.GetControllerPublishSecretRef(volumeID, util.RBDType)

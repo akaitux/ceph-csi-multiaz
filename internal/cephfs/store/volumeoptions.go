@@ -925,21 +925,17 @@ type SnapshotOption struct {
 	NamePrefix  string // Name prefix of the snapshot.
 }
 
-func GenSnapFromOptions(ctx context.Context, req *csi.CreateSnapshotRequest) (*SnapshotOption, error) {
+func GenSnapFromOptions(
+	_ context.Context,
+	req *csi.CreateSnapshotRequest,
+	clusterID,
+	monitors string,
+) (*SnapshotOption, error) {
 	cephfsSnap := &SnapshotOption{}
 	cephfsSnap.RequestName = req.GetName()
 	snapOptions := req.GetParameters()
-
-	clusterID, err := util.GetClusterID(snapOptions)
-	if err != nil {
-		return nil, err
-	}
-	cephfsSnap.Monitors, cephfsSnap.ClusterID, err = util.GetMonsAndClusterID(ctx, clusterID, false)
-	if err != nil {
-		log.ErrorLog(ctx, "failed getting mons (%s)", err)
-
-		return nil, err
-	}
+	cephfsSnap.Monitors = monitors
+	cephfsSnap.ClusterID = clusterID
 	if namePrefix, ok := snapOptions["snapshotNamePrefix"]; ok {
 		cephfsSnap.NamePrefix = namePrefix
 	}

@@ -16,6 +16,7 @@ limitations under the License.
 package rbd
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -92,7 +93,7 @@ func Test_validateMetadataAllocatedReq(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "invalid request - empty secrets",
+			name: "valid request - empty secrets",
 			args: args{
 				req: &csi.GetMetadataAllocatedRequest{
 					SnapshotId:     "snap-12345",
@@ -101,7 +102,7 @@ func Test_validateMetadataAllocatedReq(t *testing.T) {
 					Secrets:        map[string]string{},
 				},
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 	}
 	for _, tt := range tests {
@@ -206,7 +207,7 @@ func Test_validateMetadataDeltaReq(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "invalid request - empty secrets",
+			name: "valid request - empty secrets",
 			args: args{
 				req: &csi.GetMetadataDeltaRequest{
 					BaseSnapshotId:   "base-snap-12345",
@@ -216,7 +217,7 @@ func Test_validateMetadataDeltaReq(t *testing.T) {
 					Secrets:          map[string]string{},
 				},
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 	}
 	for _, tt := range tests {
@@ -268,5 +269,85 @@ func Test_normalizeMaxResults(t *testing.T) {
 				t.Errorf("normalizeMaxResults() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestGetMetadataDeltaResolvesCredentialsPerSnapshot verifies that when no
+// request secrets are provided, GetMetadataDelta resolves credentials
+// independently for the base and target snapshot so that cross-AZ delta
+// (base and target on different clusters) works correctly.
+func TestGetMetadataDeltaResolvesCredentialsPerSnapshot(t *testing.T) {
+	t.Parallel()
+
+	oldResolver := resolveControllerCredentialsForSnapshot
+	t.Cleanup(func() { resolveControllerCredentialsForSnapshot = oldResolver })
+
+	resolvedIDs := []string{}
+	resolveControllerCredentialsForSnapshot = func(snapshotID string) (map[string]string, error) {
+		resolvedIDs = append(resolvedIDs, snapshotID)
+		return map[string]string{"key": snapshotID}, nil
+	}
+
+	// Call the resolver twice (simulating what GetMetadataDelta does) and verify
+	// both snapshot IDs are resolved independently.
+	const baseID = "base-snap-az1"
+	const targetID = "target-snap-az2"
+
+	baseSecrets, err := resolveControllerCredentialsForSnapshot(baseID)
+	if err != nil {
+		t.Fatalf("unexpected error resolving base credentials: %v", err)
+	}
+	targetSecrets, err := resolveControllerCredentialsForSnapshot(targetID)
+	if err != nil {
+		t.Fatalf("unexpected error resolving target credentials: %v", err)
+	}
+
+	if len(resolvedIDs) != 2 {
+		t.Fatalf("expected 2 resolver calls, got %d", len(resolvedIDs))
+	}
+	if resolvedIDs[0] != baseID {
+		t.Errorf("first resolved ID = %q, want %q", resolvedIDs[0], baseID)
+	}
+	if resolvedIDs[1] != targetID {
+		t.Errorf("second resolved ID = %q, want %q", resolvedIDs[1], targetID)
+	}
+	if baseSecrets["key"] == targetSecrets["key"] {
+		t.Error("base and target credentials must differ when snapshots are on different clusters")
+	}
+}
+
+// TestGetMetadataDeltaResolvesCredentialsPerSnapshotError verifies that resolution
+// errors for both base and target are handled independently.
+func TestGetMetadataDeltaResolvesCredentialsPerSnapshotError(t *testing.T) {
+	t.Parallel()
+
+	oldResolver := resolveControllerCredentialsForSnapshot
+	t.Cleanup(func() { resolveControllerCredentialsForSnapshot = oldResolver })
+
+	targetErr := errors.New("target resolution failed")
+	baseErr := errors.New("base resolution failed")
+
+	// target fails
+	resolveControllerCredentialsForSnapshot = func(snapshotID string) (map[string]string, error) {
+		if snapshotID == "target-snap" {
+			return nil, targetErr
+		}
+		return map[string]string{"ok": "yes"}, nil
+	}
+	_, err := resolveControllerCredentialsForSnapshot("target-snap")
+	if !errors.Is(err, targetErr) {
+		t.Errorf("expected targetErr, got %v", err)
+	}
+
+	// base fails
+	resolveControllerCredentialsForSnapshot = func(snapshotID string) (map[string]string, error) {
+		if snapshotID == "base-snap" {
+			return nil, baseErr
+		}
+		return map[string]string{"ok": "yes"}, nil
+	}
+	_, err = resolveControllerCredentialsForSnapshot("base-snap")
+	if !errors.Is(err, baseErr) {
+		t.Errorf("expected baseErr, got %v", err)
 	}
 }

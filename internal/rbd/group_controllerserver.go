@@ -75,6 +75,18 @@ func (cs *ControllerServer) CreateVolumeGroupSnapshot(
 	}
 	defer cs.VolumeGroupLocks.Release(vgsName)
 
+	if len(req.GetSourceVolumeIds()) > 0 {
+		resolvedSecrets, resolveErr := resolveControllerCredentialsForVolume(req.GetSourceVolumeIds()[0])
+		if resolveErr != nil {
+			if len(req.GetSecrets()) == 0 {
+				return nil, status.Errorf(codes.InvalidArgument, "failed to get volume group snapshot credentials: %v", resolveErr)
+			}
+			log.WarningLog(ctx, "failed to resolve volume group snapshot credentials, falling back to request secrets: %v", resolveErr)
+		} else {
+			req.Secrets = resolvedSecrets
+		}
+	}
+
 	mgr := NewManager(cs.Driver.GetInstanceID(), req.GetParameters(), req.GetSecrets())
 	defer mgr.Destroy(ctx)
 
@@ -287,7 +299,18 @@ func (cs *ControllerServer) DeleteVolumeGroupSnapshot(
 	}
 	defer cs.VolumeGroupLocks.Release(groupSnapshotID)
 
-	mgr := NewManager(cs.Driver.GetInstanceID(), nil, req.GetSecrets())
+	secrets := req.GetSecrets()
+	resolvedSecrets, resolveErr := resolveControllerCredentialsForGroup(groupSnapshotID)
+	if resolveErr != nil {
+		if len(secrets) == 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get volume group snapshot delete credentials: %v", resolveErr)
+		}
+		log.WarningLog(ctx, "failed to resolve volume group snapshot delete credentials, falling back to request secrets: %v", resolveErr)
+	} else {
+		secrets = resolvedSecrets
+	}
+
+	mgr := NewManager(cs.Driver.GetInstanceID(), nil, secrets)
 	defer mgr.Destroy(ctx)
 
 	groupSnapshot, err := mgr.GetVolumeGroupSnapshotByID(ctx, groupSnapshotID)
@@ -342,7 +365,18 @@ func (cs *ControllerServer) GetVolumeGroupSnapshot(
 	}
 	defer cs.VolumeGroupLocks.Release(groupSnapshotID)
 
-	mgr := NewManager(cs.Driver.GetInstanceID(), nil, req.GetSecrets())
+	secrets := req.GetSecrets()
+	resolvedSecrets, resolveErr := resolveControllerCredentialsForGroup(groupSnapshotID)
+	if resolveErr != nil {
+		if len(secrets) == 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "failed to get volume group snapshot credentials: %v", resolveErr)
+		}
+		log.WarningLog(ctx, "failed to resolve volume group snapshot credentials, falling back to request secrets: %v", resolveErr)
+	} else {
+		secrets = resolvedSecrets
+	}
+
+	mgr := NewManager(cs.Driver.GetInstanceID(), nil, secrets)
 	defer mgr.Destroy(ctx)
 
 	groupSnapshot, err := mgr.GetVolumeGroupSnapshotByID(ctx, groupSnapshotID)

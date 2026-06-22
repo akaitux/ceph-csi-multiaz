@@ -18,6 +18,7 @@ package util
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/cloud-provider/volume/helpers"
 	mount "k8s.io/mount-utils"
@@ -390,6 +392,148 @@ func GetControllerPublishSecretRef(volumeId, driverType string) (string, string,
 	}
 
 	return secretName, secretNamespace, nil
+}
+
+func getSecretRefFromPV(
+	pv *corev1.PersistentVolume,
+	controllerExpand bool,
+) (string, string, error) {
+	if pv.Spec.CSI == nil {
+		return "", "", fmt.Errorf("persistentvolume %s does not contain a CSI source", pv.Name)
+	}
+
+	if controllerExpand && pv.Spec.CSI.ControllerExpandSecretRef != nil {
+		return pv.Spec.CSI.ControllerExpandSecretRef.Name, pv.Spec.CSI.ControllerExpandSecretRef.Namespace, nil
+	}
+	if pv.Spec.CSI.ControllerPublishSecretRef != nil {
+		return pv.Spec.CSI.ControllerPublishSecretRef.Name, pv.Spec.CSI.ControllerPublishSecretRef.Namespace, nil
+	}
+	if pv.Spec.CSI.NodeStageSecretRef != nil {
+		return pv.Spec.CSI.NodeStageSecretRef.Name, pv.Spec.CSI.NodeStageSecretRef.Namespace, nil
+	}
+
+	clusterSecretName := pv.Spec.CSI.VolumeAttributes["clusterSecretName"]
+	if clusterSecretName != "" {
+		namespace, err := GetPodNamespace()
+		if err != nil {
+			return "", "", fmt.Errorf("failed to get pod namespace: %w", err)
+		}
+
+		return clusterSecretName, namespace, nil
+	}
+
+	return "", "", fmt.Errorf("no secret reference found in persistentvolume %s", pv.Name)
+}
+
+// GetControllerServiceCredentials returns Kubernetes secret data for controller operations
+// by resolving the secret reference from the PersistentVolume.
+func GetControllerServiceCredentials(volumeId string, controllerExpand bool) (map[string]string, error) {
+	pv, err := k8s.GetPersistentVolumeByCSIVolumeHandle(volumeId)
+	if err != nil {
+		return nil, err
+	}
+
+	secretName, secretNamespace, err := getSecretRefFromPV(pv, controllerExpand)
+	if err != nil {
+		return nil, err
+	}
+
+	return k8s.GetSecret(secretName, secretNamespace)
+}
+
+// GetControllerServiceCredentialsForSnapshot returns Kubernetes secret data for snapshot controller
+// operations by resolving the source volume handle from the corresponding VolumeSnapshotContent.
+func GetControllerServiceCredentialsForSnapshot(snapshotID string) (map[string]string, error) {
+	volumeID, err := k8s.GetVolumeHandleFromSnapshotHandle(snapshotID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve source volume for snapshot %s: %w", snapshotID, err)
+	}
+
+	return GetControllerServiceCredentials(volumeID, false)
+}
+
+// GetControllerServiceCredentialsForSnapshotViaTopology resolves credentials
+// for a snapshot operation by looking up the VolumeSnapshotClass parameters and
+// using the clusterTopologyConfigMap to identify the cluster. This is used as
+// a fallback when the source PV is no longer available (e.g. during delete of
+// a snapshot whose PVC has been deleted).
+func GetControllerServiceCredentialsForSnapshotViaTopology(snapshotID string) (map[string]string, error) {
+	params, err := k8s.GetVolumeSnapshotClassParamsFromSnapshotHandle(snapshotID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get snapshot class params for %s: %w", snapshotID, err)
+	}
+
+	cmName := params["clusterTopologyConfigMap"]
+	if cmName == "" {
+		return nil, fmt.Errorf("clusterTopologyConfigMap not found in snapshot class parameters for snapshot %s", snapshotID)
+	}
+
+	var vi CSIIdentifier
+	if err = vi.DecomposeCSIID(snapshotID); err != nil || vi.ClusterID == "" {
+		return nil, fmt.Errorf("failed to decode cluster ID from snapshot ID %s: %w", snapshotID, err)
+	}
+
+	namespace, err := GetPodNamespace()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pod namespace: %w", err)
+	}
+
+	cm, err := k8s.GetConfigMap(namespace, cmName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get ConfigMap %s/%s: %w", namespace, cmName, err)
+	}
+
+	configJSON, ok := cm.Data["config.json"]
+	if !ok {
+		return nil, fmt.Errorf("config.json not found in ConfigMap %s/%s", namespace, cmName)
+	}
+
+	var config struct {
+		ClusterTopology []ClusterTopology `json:"clusterTopology"`
+	}
+	if err = json.Unmarshal([]byte(configJSON), &config); err != nil {
+		return nil, fmt.Errorf("failed to parse config.json from ConfigMap %s: %w", cmName, err)
+	}
+
+	cluster, found := FindClusterByID(&config.ClusterTopology, vi.ClusterID)
+	if !found {
+		return nil, fmt.Errorf("cluster %s not found in ConfigMap %s", vi.ClusterID, cmName)
+	}
+	if cluster.SecretName == "" {
+		return nil, fmt.Errorf("cluster %s has no secretName in ConfigMap %s", vi.ClusterID, cmName)
+	}
+
+	return k8s.GetSecret(cluster.SecretName, namespace)
+}
+
+// GetControllerServiceCredentialsForGroupSnapshot returns Kubernetes secret data for group snapshot controller
+// operations by resolving source volume handles from the corresponding VolumeGroupSnapshotContent.
+func GetControllerServiceCredentialsForGroupSnapshot(groupSnapshotID string) (map[string]string, error) {
+	volumeIDs, err := k8s.GetVolumeHandlesFromGroupSnapshotHandle(groupSnapshotID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve source volumes for group snapshot %s: %w", groupSnapshotID, err)
+	}
+	if len(volumeIDs) == 0 {
+		return nil, fmt.Errorf("no source volumes found for group snapshot %s", groupSnapshotID)
+	}
+
+	var firstClusterID string
+	for _, volumeID := range volumeIDs {
+		var vi CSIIdentifier
+		if err = vi.DecomposeCSIID(volumeID); err != nil {
+			return nil, fmt.Errorf("failed to decode source volume ID (%s): %w", volumeID, err)
+		}
+		if firstClusterID == "" {
+			firstClusterID = vi.ClusterID
+			continue
+		}
+		if vi.ClusterID != firstClusterID {
+			return nil, fmt.Errorf("group snapshot %s contains volumes from multiple clusters (%s, %s)",
+				groupSnapshotID, firstClusterID, vi.ClusterID)
+		}
+	}
+
+	return GetControllerServiceCredentials(volumeIDs[0], false)
 }
 
 func getControllerPublishSecretRef(clusterId, driverType string) (string, string, error) {

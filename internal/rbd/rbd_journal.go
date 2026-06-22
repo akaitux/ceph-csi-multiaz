@@ -470,8 +470,59 @@ func updateTopologyConstraints(rbdVol *rbdVolume, rbdSnap *rbdSnapshot) error {
 			rbdVol.JournalPool = poolName
 		}
 
+		// When using cluster topology, set cluster fields so rbdVol can
+		// connect to the correct cluster for journal and image operations.
+		if rbdVol.ClusterTopologies != nil {
+			cluster, topology, clusterErr := util.FindClusterAndTopology(rbdVol.ClusterTopologies, rbdVol.TopologyRequirement)
+			if clusterErr != nil {
+				return clusterErr
+			}
+			if cluster.ClusterID != "" {
+				rbdVol.ClusterID = cluster.ClusterID
+				rbdVol.Monitors = cluster.Monitors
+				if cluster.Pool != "" {
+					rbdVol.Pool = cluster.Pool
+					rbdVol.JournalPool = cluster.Pool
+				}
+				if cluster.DataPool != "" {
+					rbdVol.DataPool = cluster.DataPool
+				}
+				if topology != nil {
+					rbdVol.Topology = topology
+				}
+				rbdVol.ClusterSecretName = cluster.SecretName
+				rbdVol.RadosNamespace, err = util.GetRBDRadosNamespace(util.CsiConfigFile, rbdVol.ClusterID)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
 		return nil
 	}
+	if rbdVol.ClusterTopologies != nil {
+		cluster, topology, err := util.FindClusterAndTopology(rbdVol.ClusterTopologies, rbdVol.TopologyRequirement)
+		if err != nil {
+			return err
+		}
+		if cluster.ClusterID == "" {
+			return fmt.Errorf("no matching cluster found for provided topology requirements")
+		}
+		rbdVol.ClusterID = cluster.ClusterID
+		rbdVol.Monitors = cluster.Monitors
+		rbdVol.Pool = cluster.Pool
+		rbdVol.DataPool = cluster.DataPool
+		rbdVol.JournalPool = cluster.Pool
+		rbdVol.Topology = topology
+		rbdVol.ClusterSecretName = cluster.SecretName
+		rbdVol.RadosNamespace, err = util.GetRBDRadosNamespace(util.CsiConfigFile, rbdVol.ClusterID)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	}
+
 	// update request based on topology constrained parameters (if present)
 	poolName, dataPoolName, topology, err := util.FindPoolAndTopology(rbdVol.TopologyPools, rbdVol.TopologyRequirement)
 	if err != nil {
